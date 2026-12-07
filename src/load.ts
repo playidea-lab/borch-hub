@@ -385,6 +385,10 @@ function opfsShelf(dir: FileSystemDirectoryHandle, name: string): Shelf {
     async read() {
       try {
         const file = await (await dir.getFileHandle(name)).getFile();
+        // **빈 파일은 없는 것이다.** getFileHandle({create}) 가 내용보다 먼저 만들기 때문에,
+        // 다른 탭이 쓰는 중이거나 쓰다 죽은 자리에 남는다. 꺼낸 것으로 보면 길이 검사에서
+        // 던져 로드가 실패한다 — 받으러 가고, 받은 뒤 write 가 온전한 것으로 채운다.
+        if (file.size === 0) return null;
         return new Uint8Array(await file.arrayBuffer());
       } catch {
         // NotFoundError 가 보통이고, 그 밖의 읽기 실패도 결과는 같다 — 받으러 간다.
@@ -401,7 +405,7 @@ function opfsShelf(dir: FileSystemDirectoryHandle, name: string): Shelf {
       } catch {
         // 할당량, 쓰기 스트림이 없는 브라우저. createWritable 은 임시 파일에 쓰므로 abort 하면
         // 쓰던 바이트는 버려지고, 남는 것은 getFileHandle({create}) 가 만든 **빈 파일**이다.
-        // 그것만 지운다 — 남으면 다음 방문에 길이가 틀려 한 번 실패한 뒤에야 빠진다. 빈 것이
+        // 그것만 지운다 — 읽을 때 없는 것으로 보긴 하지만 자리를 차지할 이유는 없다. 빈 것이
         // 아니면 그 사이 다른 탭이 끝까지 써 둔 것이므로(이름이 해시라 모든 탭이 같은
         // 파일을 쓴다) 손대지 않는다.
         await stream?.abort().catch(() => undefined);

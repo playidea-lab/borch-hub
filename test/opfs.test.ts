@@ -306,6 +306,24 @@ test("쓰다 실패해도 그 사이 다른 탭이 끝까지 써 둔 파일은 �
   } finally { undo(); }
 });
 
+test("빈 파일은 통에 없는 것으로 보고 받으러 간다 — 다른 탭이 쓰는 중이거나 쓰다 죽은 자리", async () => {
+  // getFileHandle({create}) 가 내용보다 먼저 빈 파일을 만든다. 그것을 꺼낸 것으로 보면
+  // 길이 검사에서 던지고, 사용자에게는 로드 실패로 보인다.
+  const { bytes, doc, sha } = cargo();
+  const manifest = parseManifest(doc);
+  const root = new FakeDir();
+  const dir = await root.getDirectoryHandle("borch-hub-v1", { create: true });
+  dir.files.set(sha, new Uint8Array(0));
+  const undo = withStores(root, new WatchBox());
+  try {
+    const server = serve(manifest.weights.url, bytes);
+    const got = await fetchWeights(manifest, MANIFEST_URL, { fetch: server.fetch });
+    assert.deepEqual(got, bytes);
+    assert.equal(server.calls(), 1);
+    assert.deepEqual(dir.files.get(sha), bytes, "받은 뒤에는 온전한 파일로 채운다");
+  } finally { undo(); }
+});
+
 test("Cache API 가 열리지 않아도 OPFS 로 싣고 둔다", async () => {
   // 사생활 보호 창 등에서 caches.open 이 SecurityError 를 던진다. 통 하나의 실패가
   // 받는 일 전체의 실패가 되면 안 된다.
