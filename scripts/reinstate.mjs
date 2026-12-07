@@ -151,10 +151,13 @@ const DEFECTS = [
     //
     // 이 결함은 **큰 화물에서만** 난다. 캐시가 가장 필요한 쪽에서만 죽으므로
     // 작은 것으로 시험하는 동안에는 영영 안 보인다 — 346MB 를 재다가 걸렸다.
-    find: "    try {\n      await box.put(url, new Response(bytes as unknown as BodyInit));\n"
-      + "    } catch {",
-    with: "    {\n      await box.put(url, new Response(bytes as unknown as BodyInit));\n"
-      + "    } if (false) {",
+    //
+    // 통이 둘(OPFS, Cache API)이 된 뒤로 가드는 `cacheShelf.write` 안에 있다. 노드에는 OPFS 가
+    // 없으므로 이 검사에서 통은 Cache API 하나고, 가드를 걷으면 던지기가 `fetchWeights` 까지 온다.
+    find: "      try {\n        await box.put(url, new Response(bytes as unknown as BodyInit));\n"
+      + "        return true;\n      } catch {",
+    with: "      {\n        await box.put(url, new Response(bytes as unknown as BodyInit));\n"
+      + "        return true;\n      } if (false) {",
     caughtBy: "통에 못 넣어도 실린다",
   },
   {
