@@ -27,7 +27,7 @@ const CACHE_NAME = "borch-hub-v1";
 export interface LoadOptions {
   /** 인증이 필요한 자리를 위한 훅. 안 주면 전역 `fetch`. */
   readonly fetch?: typeof fetch;
-  /** Cache API 로 재사용할지. 기본은 쓴다 — 45MB 를 새로고침마다 받을 이유가 없다. */
+  /** 받은 가중치를 OPFS(없으면 Cache API)에 두고 재사용할지. 기본은 쓴다 — 45MB 를 새로고침마다 받을 이유가 없다. */
   readonly cache?: boolean;
   readonly onProgress?: (received: number, total: number) => void;
   /**
@@ -270,19 +270,18 @@ export async function fetchWeights(
   manifest: Manifest, manifestUrl: string, opts: LoadOptions = {},
 ): Promise<Uint8Array> {
   const url = resolve(manifestUrl, manifest.weights.url);
-  const useCache = (opts.cache ?? true) && typeof caches !== "undefined";
-  const box = useCache ? await caches.open(CACHE_NAME) : null;
+  const shelves = (opts.cache ?? true) ? await openShelves(url, manifest.weights.sha256) : [];
 
   let bytes: Uint8Array | null = null;
-  let fromCache = false;
-  if (box) {
-    const hit = await box.match(url);
-    if (hit) {
-      bytes = new Uint8Array(await hit.arrayBuffer());
-      fromCache = true;
+  let from: Shelf | null = null;
+  for (const shelf of shelves) {
+    bytes = await shelf.read();
+    if (bytes !== null) {
+      from = shelf;
       // **통에서 꺼낸 것도 알린다.** 안 알리면 받는 쪽의 진행 막대가 0 에 멈춘 채로
       // 모델이 튀어나온다 — 캐시가 있는 사람에게만 화면이 고장 난 것처럼 보인다.
       tell(opts, bytes.length, manifest.weights.bytes);
+      break;
     }
   }
   if (bytes === null) bytes = await download(url, manifest.weights.bytes, opts);
@@ -292,7 +291,7 @@ export async function fetchWeights(
   } catch (err) {
     // **틀린 것이 통에 들어 있었으면 빼낸다.** 안 그러면 그 통이 같은 실패를 영원히
     // 내놓고, 받는 쪽에는 통을 비울 방법이 없다 — 재는 것만으로는 부족하다.
-    if (fromCache && box) await box.delete(url);
+    if (from) await from.remove();
     throw err;
   }
 
@@ -307,15 +306,145 @@ export async function fetchWeights(
   // internal error` 로 죽었다. Cache API 는 한 항목의 크기에 제 나름의 한계가 있고,
   // 그 한계는 브라우저마다 다르며 우리가 미리 알 방법이 없다. 큰 화물일수록 이
   // 자리에서 죽는다는 것은 **큰 화물일수록 캐시가 필요한 것과 정확히 반대**다.
-  if (box && !fromCache) {
-    try {
-      await box.put(url, new Response(bytes as unknown as BodyInit));
-    } catch {
-      // 삼키는 것이 맞는 드문 자리다. 부르는 쪽이 할 수 있는 일이 없고, 결과도
-      // 달라지지 않는다 — 다음에 한 번 더 받을 뿐이다.
+  //
+  // 그래서 **OPFS 가 먼저다** (`openShelves`). 못 넣으면 다음 통으로 물러서고, 어느 통도
+  // 못 받으면 그대로 돌려준다.
+  if (from === null) {
+    for (const shelf of shelves) {
+      if (await shelf.write(bytes)) break;
     }
   }
   return bytes;
+}
+
+/**
+ * 받은 바이트를 두는 통 하나. **읽기는 없으면 null, 쓰기는 못 넣으면 false** — 어느 쪽도
+ * 던지지 않는다. 통의 실패는 받는 일의 실패가 아니다(위 `fetchWeights` 의 주석).
+ */
+interface Shelf {
+  read(): Promise<Uint8Array | null>;
+  write(bytes: Uint8Array): Promise<boolean>;
+  remove(): Promise<void>;
+}
+
+/**
+ * 쓸 수 있는 통들을 **먼저 볼 순서로.** OPFS, 그다음 Cache API.
+ *
+ * OPFS 가 먼저인 것은 크기 때문이다. Cache API 는 한 항목에 브라우저마다 다른 한계가 있어
+ * 346MB 를 거부했고, OPFS 는 파일이라 한도가 출처의 할당량 하나뿐이다. 이름은 매니페스트의
+ * sha256 — 같은 바이트는 주소가 달라도 한 벌이고, 주소가 바뀌어도 다시 받지 않는다.
+ *
+ * Cache API 를 뒤에 남기는 것은 둘 때문이다. OPFS 가 없거나 쓰기를 거부하는 자리(쓰기 스트림이
+ * 없는 브라우저, 사생활 보호 창)에서 예전처럼 동작하고, 이 판 이전에 Cache API 에 들어간
+ * 것을 다시 받지 않고 꺼내 쓴다.
+ */
+async function openShelves(url: string, sha256: string): Promise<Shelf[]> {
+  const shelves: Shelf[] = [];
+  const dir = await opfsDir();
+  if (dir) shelves.push(opfsShelf(dir, sha256));
+  if (typeof caches !== "undefined") {
+    try {
+      shelves.push(cacheShelf(await caches.open(CACHE_NAME), url));
+    } catch {
+      // 사생활 보호 창 등에서 SecurityError 를 던진다. 이 통이 없는 것과 같다.
+    }
+  }
+  return shelves;
+}
+
+/** OPFS 안의 우리 디렉터리. 없거나 열 수 없으면 null — 그 자리는 Cache API 가 맡는다. */
+async function opfsDir(): Promise<FileSystemDirectoryHandle | null> {
+  const storage = (globalThis as { navigator?: { storage?: Partial<StorageManager> } }).navigator?.storage;
+  if (typeof storage?.getDirectory !== "function") return null;
+  try {
+    const root = await storage.getDirectory();
+    return await root.getDirectoryHandle(CACHE_NAME, { create: true });
+  } catch {
+    // 사생활 보호 창의 Firefox 는 여기서 SecurityError 를 던진다. OPFS 가 없는 것과 같다.
+    return null;
+  }
+}
+
+function opfsShelf(dir: FileSystemDirectoryHandle, name: string): Shelf {
+  const remove = async (): Promise<void> => {
+    try {
+      await dir.removeEntry(name);
+    } catch {
+      // 없는 것을 지우려 한 것이다. 남은 것이 없으니 할 일도 없다.
+    }
+  };
+  const removeIfEmpty = async (): Promise<void> => {
+    try {
+      const file = await (await dir.getFileHandle(name)).getFile();
+      if (file.size === 0) await remove();
+    } catch {
+      // 파일이 없다. 지울 것도 없다.
+    }
+  };
+  return {
+    async read() {
+      try {
+        const file = await (await dir.getFileHandle(name)).getFile();
+        // **빈 파일은 없는 것이다.** getFileHandle({create}) 가 내용보다 먼저 만들기 때문에,
+        // 다른 탭이 쓰는 중이거나 쓰다 죽은 자리에 남는다. 꺼낸 것으로 보면 길이 검사에서
+        // 던져 로드가 실패한다 — 받으러 가고, 받은 뒤 write 가 온전한 것으로 채운다.
+        if (file.size === 0) return null;
+        return new Uint8Array(await file.arrayBuffer());
+      } catch {
+        // NotFoundError 가 보통이고, 그 밖의 읽기 실패도 결과는 같다 — 받으러 간다.
+        return null;
+      }
+    },
+    async write(bytes) {
+      let stream: FileSystemWritableFileStream | null = null;
+      try {
+        stream = await (await dir.getFileHandle(name, { create: true })).createWritable();
+        await stream.write(bytes as unknown as BufferSource);
+        await stream.close();
+        return true;
+      } catch {
+        // 할당량, 쓰기 스트림이 없는 브라우저. createWritable 은 임시 파일에 쓰므로 abort 하면
+        // 쓰던 바이트는 버려지고, 남는 것은 getFileHandle({create}) 가 만든 **빈 파일**이다.
+        // 그것만 지운다 — 읽을 때 없는 것으로 보긴 하지만 자리를 차지할 이유는 없다. 빈 것이
+        // 아니면 그 사이 다른 탭이 끝까지 써 둔 것이므로(이름이 해시라 모든 탭이 같은
+        // 파일을 쓴다) 손대지 않는다.
+        await stream?.abort().catch(() => undefined);
+        await removeIfEmpty();
+        return false;
+      }
+    },
+    remove,
+  };
+}
+
+function cacheShelf(box: Cache, url: string): Shelf {
+  return {
+    async read() {
+      try {
+        const hit = await box.match(url);
+        return hit ? new Uint8Array(await hit.arrayBuffer()) : null;
+      } catch {
+        // 통에서 못 꺼내는 것은 통에 없는 것과 같다 — 받으러 간다.
+        return null;
+      }
+    },
+    async write(bytes) {
+      try {
+        await box.put(url, new Response(bytes as unknown as BodyInit));
+        return true;
+      } catch {
+        // 346MB 에서 실측된 거부다. 받는 일은 이미 끝났다 — 다음에 한 번 더 받을 뿐이다.
+        return false;
+      }
+    },
+    async remove() {
+      try {
+        await box.delete(url);
+      } catch {
+        // 못 빼도 부르는 쪽은 이미 해시 실패를 던지는 중이다. 그 실패를 가리지 않는다.
+      }
+    },
+  };
 }
 
 /** 길이와 해시. 둘 다 **싣기 전에** 본다. */
